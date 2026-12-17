@@ -5,6 +5,7 @@ import { type PieceFov, type FovMove, fovSquares, describeMove, plainSan, PIECE_
 import { buildPieceRequest, relayPayload, type RelayPayload, type PoolEntry, D3_MAX_CHOICES, PIECE_ROLE_WEIGHTS, DEFAULT_TEMPERING, type Tempering } from "./scoring";
 import type { DecisionModel, Request, Response } from "./types";
 import type { Rng } from "./rng";
+import { applyRepetition, type RepetitionConfig } from "./repetition";
 
 /** Blend exponent α: final ∝ poolShare^α × kingProb^(1−α), combined in log space. α = 1 ignores the King,
  *  α = 0 ignores the pool. Surfaced per candidate and in the relay log; tunable from the bench hook. */
@@ -32,7 +33,7 @@ export interface PieceLog {
   note?: string;
 }
 
-export interface PieceScores { relays: RelayPayload[]; logs: PieceLog[]; error?: string; /** Pieces whose answer was missing or malformed. */ malformed: string[]; ms: number }
+export interface PieceScores { relays: RelayPayload[]; logs: PieceLog[]; error?: string; /** Pieces whose answer was missing or malformed. */ malformed: string[]; /** systemOneBatch resolved to undefined or a non-array. */ batchMalformed?: boolean; /** The batch call timed out. */ timedOut?: boolean; ms: number }
 
 /** Why a choice answer is unusable, or null if it is fine. */
 export function choiceProblem(res: Response | undefined, name: string, keys: string[]): string | null {
@@ -69,10 +70,14 @@ export async function scorePieces(model: DecisionModel, fovs: PieceFov[], opts: 
   }
   let error: string | undefined;
   const malformed: string[] = [];
+  let batchMalformed = false;
+  let timedOut = false;
   if (asks.length) {
     let res: Response[] = [];
     try { res = await model.systemOneBatch(asks.map((a) => a.req)); }
-    catch (e) { error = (e as Error).message ?? String(e); }
+    catch (e) { error = (e as Error).message ?? String(e); timedOut = (e as Error)?.name === "CallTimeoutError"; }
+    if (!error && !Array.isArray(res)) { error = "batch call returned " + (res === undefined ? "undefined" : "a non-array result"); batchMalformed = true; }
+    if (!Array.isArray(res)) res = [];
     asks.forEach((a, i) => {
       const p = choiceProbs(res[i], a.offered.map((m) => m.uci));
       if (!p) {
@@ -86,7 +91,7 @@ export async function scorePieces(model: DecisionModel, fovs: PieceFov[], opts: 
     });
   }
   const relays = logs.flatMap((l) => (l.relay ? [l.relay] : []));
-  return { relays, logs, malformed, ...(error ? { error } : {}), ms: performance.now() - t0 };
+  return { relays, logs, malformed, ...(error ? { error } : {}), ...(batchMalformed ? { batchMalformed } : {}), ...(timedOut ? { timedOut } : {}), ms: performance.now() - t0 };
 }
 
 export interface RankedCandidate {
@@ -94,6 +99,7 @@ export interface RankedCandidate {
   normalizedWeight: number; pieceMoveCount: number; lift: number; roleWeight: number;
   score: number; share: number; kingProb: number; blendAlpha: number; final: number;
   temperedLift: number; roleFactor: number;
+  repetitionCount?: number; repetitionFactor?: number; threefold?: boolean;
 }
 export type DecisionSource = "king-choice" | "forced" | "pool-top" | "fallback-pool" | "fallback-random" | "no-relay";
 export interface KingDecision {
@@ -114,6 +120,9 @@ export interface KingOptions {
   alpha?: number;
   /** The pieces' batched call failed: the turn is degraded and uses a seeded random legal move. */
   piecesFailed?: boolean;
+  /** Legal moves the side really has. "forced" only when this is 1; repetition avoidance may narrow `legal` to a
+   *  single move while the side still has alternatives, which is a decision, not a forced move. */
+  legalCount?: number;
   piecesError?: string;
   /** Pieces whose answers were malformed (the turn is flagged malformed). */
   piecesMalformed?: string[];
@@ -165,7 +174,7 @@ export async function kingDecide(model: DecisionModel, ctx: KingContext, pool: P
   };
 
   // "forced" only when the side has exactly one legal move.
-  if (legal.size === 1) return done([...legal][0]!, "forced", byPool(), "only one legal move");
+  if ((opts.legalCount ?? legal.size) === 1) return done([...legal][0]!, "forced", byPool(), "only one legal move");
   if (opts.piecesFailed) return done(randomLegal(legal, rng), "fallback-random", byPool(), "degraded: the pieces' model call failed", { degraded: true, reason: "pieces: batch call failed" + (opts.piecesError ? ": " + opts.piecesError : "") });
   if (cands.length === 0) return done(randomLegal(legal, rng), "fallback-random", [], "no candidates came back from the pieces", { malformed: true, reason: "pieces: no candidates came back" });
   if (cands.length === 1) return done(cands[0]!.move.uci, "pool-top", byPool(), "only one candidate in the pool; no King call");
@@ -176,7 +185,11 @@ export async function kingDecide(model: DecisionModel, ctx: KingContext, pool: P
     res = await model.systemOne(kingState(ctx, cands), {
       final: { type: "choice", instructions: "You are the " + COLOR_NAMES[ctx.color] + " king. Your pieces relayed weighted moves from what they can each see. Pick the one move your side plays now.", criteria },
     });
-  } catch (e) { const msg = (e as Error).message ?? String(e); return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King call failed, played the top pool move: " + msg, { degraded: true, reason: "King call failed: " + msg }); }
+  } catch (e) {
+    const msg = (e as Error).message ?? String(e);
+    const to = (e as Error)?.name === "CallTimeoutError";
+    return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King call failed, played the top pool move: " + msg, { degraded: true, reason: to ? "King call timeout (" + msg + ")" : "King call failed: " + msg });
+  }
   const a = res?.answers?.final;
   const kingBad = !a ? "answer missing" : a.type !== "choice" ? "not a choice answer" : !(a.choice in criteria) ? "choice outside the pool"
     : choiceProblem(res, "final", cands.map((e) => e.move.uci));
@@ -189,14 +202,18 @@ export async function kingDecide(model: DecisionModel, ctx: KingContext, pool: P
 }
 
 /** Baseline: each piece's top pick only, no role weights and no King call; ties broken by the seeded rng. */
-export function noRelayDecide(relays: RelayPayload[], legal: Set<string>, rng: Rng): KingDecision {
+export function noRelayDecide(relays: RelayPayload[], legal: Set<string>, rng: Rng, rep?: { counts: Map<string, number>; nonThreefoldLegal: Set<string>; cfg: RepetitionConfig }): KingDecision {
   const t0 = performance.now();
   const alpha = KING_BLEND_ALPHA;
   const picks = relays.map((r) => {
     let best = 0; r.normalizedWeights.forEach((w, i) => w > r.normalizedWeights[best]! && (best = i));
     return { r, move: r.moves[best]!, w: r.normalizedWeights[best]!, n: r.moves.length };
   }).filter((p) => legal.has(p.move.uci));
-  const ranking: RankedCandidate[] = picks.map((p) => ({ uci: p.move.uci, san: p.move.san, piece: p.r.piece, normalizedWeight: p.w, pieceMoveCount: p.n, lift: p.n * p.w, temperedLift: p.n * p.w, roleWeight: 1, roleFactor: 1, score: p.w, share: p.w, kingProb: 0, blendAlpha: alpha, final: p.w })).sort((a, b) => b.final - a.final || (a.uci < b.uci ? -1 : 1));
+  let ranking: RankedCandidate[] = picks.map((p) => ({ uci: p.move.uci, san: p.move.san, piece: p.r.piece, normalizedWeight: p.w, pieceMoveCount: p.n, lift: p.n * p.w, temperedLift: p.n * p.w, roleWeight: 1, roleFactor: 1, score: p.w, share: p.w, kingProb: 0, blendAlpha: alpha, final: p.w })).sort((a, b) => b.final - a.final || (a.uci < b.uci ? -1 : 1));
+  if (rep) {
+    const adj = applyRepetition(ranking, rep.counts, rep.nonThreefoldLegal, rep.cfg);
+    ranking = adj.map((c) => ({ ...c, final: c.final * c.repetitionFactor, score: c.score * c.repetitionFactor })).sort((a, b) => b.final - a.final || (a.uci < b.uci ? -1 : 1));
+  }
   if (!picks.length) return { uci: randomLegal(legal, rng), source: "fallback-random", ranking, blendAlpha: alpha, note: "no picks came back from the pieces", ms: performance.now() - t0, degraded: false, malformed: false };
   const top = ranking.filter((c) => c.final === ranking[0]!.final);
   const chosen = top[Math.min(top.length - 1, Math.floor(rng() * top.length))]!;

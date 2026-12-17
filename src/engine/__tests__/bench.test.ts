@@ -50,7 +50,7 @@ describe("window.systemOneChess bench hook", () => {
   it("side overrides whose move it is", async () => {
     const api = createBenchApi({ getModel: () => new HeuristicModel(seeded(2)), ensureReady: async () => {} });
     const r = await api.getMove("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "b");
-    expect(["7", "8"]).toContain(r.uci[1]);
+    expect(["7", "8"]).toContain(r.uci![1]);
   });
 
   it("setSeed makes results deterministic", async () => {
@@ -58,7 +58,7 @@ describe("window.systemOneChess bench hook", () => {
       const api = createBenchApi({ getModel: () => new HeuristicModel(seeded(42)), ensureReady: async () => {} });
       api.setSeed(seed);
       const a = [] as string[];
-      for (const f of [FEN, "4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1"]) a.push((await api.getMove(f)).uci);
+      for (const f of [FEN, "4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1"]) a.push((await api.getMove(f)).uci!);
       return a;
     };
     expect(await run(5)).toEqual(await run(5));
@@ -88,8 +88,9 @@ describe("window.systemOneChess bench hook", () => {
     expect(ra.ranking.length).toBeGreaterThan(rb.ranking.length);
   });
 
-  it("throws on a finished game", async () => {
+  it("reports a finished game (gameOver, result, reason) instead of a move", async () => {
     const api = createBenchApi({ getModel: () => new HeuristicModel(), ensureReady: async () => {} });
-    await expect(api.getMove("k7/8/1Q6/8/8/8/8/4K3 b - - 0 1")).rejects.toThrow(/game over/);
+    const r = await api.getMove("k7/8/1Q6/8/8/8/8/4K3 b - - 0 1");
+    expect(r).toMatchObject({ uci: null, gameOver: true, result: "stalemate", winner: null });
   });
 });

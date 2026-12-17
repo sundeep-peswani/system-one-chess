@@ -4,6 +4,9 @@ import { GameController, type TurnRecord } from "./engine/turn";
 import { HeuristicModel } from "./engine/heuristic";
 import { checkWebGPU, explainLoadError, type GpuCheck } from "./engine/webgpu";
 import { loadD3 } from "./engine/d3";
+import { createModelCache, type ModelCache } from "./model/opfsCache";
+import { D3_LITE_URL, D3_LITE_REVISION } from "./engine/webgpu";
+import { serializeModel } from "./engine/serialize";
 import { fogSquares, ALL_SQUARES, PIECE_NAMES } from "./engine/fov";
 import { PIECE_ROLE_WEIGHTS } from "./engine/scoring";
 import { KING_BLEND_ALPHA, type PieceLog } from "./engine/relay";
@@ -29,6 +32,19 @@ let highlight: Set<string> = new Set();
 let revealAi = false;
 let loopToken = 0;
 let lastError = "";
+let cache: ModelCache | null = null;
+
+async function refreshCacheStatus() {
+  try {
+    cache ??= await createModelCache(D3_LITE_URL, undefined, { revision: D3_LITE_REVISION });
+    const st = await cache.status();
+    $("#cache-status").textContent = st.note;
+    // Disabled while d3-lite loads, so the files decision.js is reading are never removed underneath it.
+    $<HTMLButtonElement>("#clear-cache").disabled = st.bytes === 0 || !!d3Loading && !d3;
+  } catch (e) {
+    $("#cache-status").textContent = "Model cache status unavailable: " + (e as Error).message;
+  }
+}
 
 const activeModel = (): DecisionModel | null => (engine === "d3" ? d3 : mock);
 
@@ -46,7 +62,11 @@ $("#app").innerHTML = `
     <div class="progress"><div id="bar"></div></div>
     <span id="phase" class="muted">Not loaded</span>
   </div>
-  <p class="muted small">Weights stream from Hugging Face (Jacqkues/d3-lite-decisionjs) with HTTP Range requests and stay in your browser's HTTP cache, so a reload is usually faster. Nothing is uploaded.</p>
+  <p class="muted small">Weights come from a pinned revision of Hugging Face Jacqkues/d3-lite-decisionjs. They are downloaded once into your browser's private file storage (OPFS) and later visits load from disk with no network requests; without OPFS they stream with HTTP Range requests. Nothing is uploaded.</p>
+  <div class="row">
+    <span id="cache-status" class="muted small">Checking model cache…</span>
+    <button id="clear-cache">Clear cached model</button>
+  </div>
 </section>
 <main>
   <section class="panel board-panel">
@@ -94,7 +114,7 @@ function onDeviceLost(reason: string) {
   btn.disabled = false; btn.textContent = "Reload d3-lite";
   setPhase("GPU device lost");
   setBar(0);
-  banner("error", "The GPU device was lost (" + reason + "). The model was unloaded. Click \u201cReload d3-lite\u201d to load it again (weights usually come from the browser cache), or switch to the Mock engine. No page refresh needed.");
+  banner("error", "The GPU device was lost (" + reason + "). The model was unloaded. Click \u201cReload d3-lite\u201d to load it again (from the on-disk cache when available), or switch to the Mock engine. No page refresh needed.");
   if (engine === "d3") game.setModel(mock);
   render();
 }
@@ -108,11 +128,22 @@ async function ensureD3(): Promise<void> {
     try {
       if (gpu && !gpu.ok) throw new Error("decision.js: WebGPU is not available");
       const t0 = performance.now();
-      d3 = await loadD3((loaded, total) => {
-        setBar(loaded / total);
-        const mb = (n: number) => (n / 1e6).toFixed(0);
-        setPhase("Downloading weights: " + mb(loaded) + " / " + mb(total) + " MB (" + pct(loaded / total) + ")" + (loaded >= total ? " · building GPU pipelines…" : ""));
-      }, setPhase, onDeviceLost);
+      $<HTMLButtonElement>("#clear-cache").disabled = true;
+      try { cache ??= await createModelCache(D3_LITE_URL, undefined, { revision: D3_LITE_REVISION }); } catch { cache = null; }
+      const mb = (n: number) => (n / 1e6).toFixed(0);
+      const raw = await loadD3({
+        onDownload: (loaded, total) => { setBar(loaded / total); setPhase("Downloading d3-lite into the on-disk cache (one time): " + mb(loaded) + " / " + mb(total) + " MB (" + pct(loaded / total) + ")"); },
+        onProgress: (loaded, total) => { setBar(loaded / total); setPhase("Loading weights: " + mb(loaded) + " / " + mb(total) + " MB (" + pct(loaded / total) + ")" + (loaded >= total ? " · building GPU pipelines…" : "")); },
+        onPhase: setPhase,
+        onDeviceLost,
+      }, cache);
+      // One serialized queue for the d3 engine, shared by the game and the bench hook.
+      d3 = serializeModel(raw, {
+        onWedged: ({ hardDeadlineMs }) => banner("warn", "d3-lite did not finish a call within " + (hardDeadlineMs / 1000).toFixed(0) + " s; reloading it from the disk cache…"),
+        onReloaded: () => banner("ok", "d3-lite was reloaded after a stuck call."),
+        onReloadFailed: (e) => banner("error", "Reloading d3-lite after a stuck call failed: " + explainLoadError(e).message),
+      });
+      void refreshCacheStatus();
       setBar(1);
       setPhase("d3-lite ready in " + ((performance.now() - t0) / 1000).toFixed(1) + " s");
       banner("ok", "d3-lite loaded on WebGPU. Pieces and King now decide with the real model.");
@@ -124,6 +155,8 @@ async function ensureD3(): Promise<void> {
       setPhase("Load failed");
       btn.disabled = false;
       d3Loading = null;
+      // The fill may have finished before the failure: re-enable Clear and show what is really on disk (N2).
+      void refreshCacheStatus();
       throw e;
     }
   })();
@@ -273,13 +306,13 @@ function renderRecord(rec: TurnRecord): string {
   const k = rec.king;
   const src = k.source === "king-choice" ? "King systemOne choice" : k.source === "forced" ? "forced (" + esc(k.note ?? "") + ")" : k.source === "pool-top" ? "top pool move (" + esc(k.note ?? "") + ")" : k.source === "fallback-pool" ? "fallback: top pool move (" + esc(k.note ?? "") + ")" : k.source === "no-relay" ? "no-relay baseline" : "fallback: random legal move (" + esc(k.note ?? "") + ")";
   const rows = k.ranking.slice(0, 12).map((c, i) =>
-    '<tr class="' + (c.uci === k.uci ? "chosen" : "") + '" data-fov="' + c.piece.square + " " + c.uci.slice(2, 4) + '"><td>' + (i + 1) + "</td><td><b>" + esc(c.san) + "</b></td><td>" + GLYPH[c.piece.type] + " " + c.piece.square + "</td><td>" + pct(c.normalizedWeight) + "</td><td>" + c.pieceMoveCount + "</td><td>" + c.lift.toFixed(2) + "</td><td>×" + c.roleWeight + "</td><td>" + pct(c.share) + "</td><td>" + pct(c.kingProb) + "</td><td>" + pct(c.final) + "</td></tr>").join("");
+    '<tr class="' + (c.uci === k.uci ? "chosen" : "") + '" data-fov="' + c.piece.square + " " + c.uci.slice(2, 4) + '"><td>' + (i + 1) + "</td><td><b>" + esc(c.san) + "</b></td><td>" + GLYPH[c.piece.type] + " " + c.piece.square + "</td><td>" + pct(c.normalizedWeight) + "</td><td>" + c.pieceMoveCount + "</td><td>" + c.lift.toFixed(2) + "</td><td>×" + c.roleWeight + "</td><td>" + pct(c.share) + "</td><td>" + pct(c.kingProb) + "</td><td>" + pct(c.final) + "</td><td>" + (c.repetitionCount ? (c.repetitionCount >= 2 ? "3rd×" : "repeat") + " ×" + (c.repetitionFactor ?? 1) : "–") + "</td></tr>").join("");
   const mobile = rec.pieces.filter((p) => p.status !== "immobile").length;
   return '<article class="ply"><header><b>Ply ' + rec.ply + "</b> · " + (rec.color === "w" ? "White" : "Black") + (rec.inCheck ? ' · <span class="badge red">King in check</span>' : "") +
     " · played <b>" + esc(rec.san ?? k.uci) + "</b></header>" +
     '<details><summary>Phase 1 · pieces (' + mobile + "/" + rec.pieces.length + " mobile) · " + rec.msPieces.toFixed(0) + " ms</summary>" + rec.pieces.map((p) => renderPiece(p, rec.roleWeights as Record<PieceSymbol, number>)).join("") + "</details>" +
-    '<div class="king"><div>Phase 2 · King · <span class="badge ' + (k.source === "king-choice" ? "green" : k.source === "forced" ? "blue" : "red") + '">' + src + "</span> · " + rec.msKing.toFixed(0) + " ms · pool of " + rec.pool.length + " · α = " + rec.kingBlendAlpha + " · tempering lift^" + rec.tempering.liftExponent + " role^" + rec.tempering.roleExponent + (rec.degraded || rec.malformed ? ' · <span class="badge red">' + (rec.degraded ? "degraded" : "malformed") + (rec.degradedReason ? ": " + esc(rec.degradedReason) : "") + "</span>" : "") + "</div>" +
-    (rows ? '<table><thead><tr><th>#</th><th>move</th><th>piece</th><th>piece w</th><th>moves</th><th>lift</th><th>role</th><th>pool share</th><th>King p</th><th>final</th></tr></thead><tbody>' + rows + "</tbody></table>" : "") +
+    '<div class="king"><div>Phase 2 · King · <span class="badge ' + (k.source === "king-choice" ? "green" : k.source === "forced" ? "blue" : "red") + '">' + src + "</span> · " + rec.msKing.toFixed(0) + " ms · pool of " + rec.pool.length + " · α = " + rec.kingBlendAlpha + " · tempering lift^" + rec.tempering.liftExponent + " role^" + rec.tempering.roleExponent + (rec.repetition ? " · repetition avoidance " + (rec.repetition.enabled ? "on" : "off") + (rec.repetition.excludedThreefold.length ? " (excluded threefold: " + esc(rec.repetition.excludedThreefold.join(", ")) + ")" : "") + (rec.repetition.penalized.length ? " (penalized repeats: " + esc(rec.repetition.penalized.join(", ")) + ")" : "") : "") + (rec.degraded || rec.malformed ? ' · <span class="badge red">' + (rec.degraded ? "degraded" : "malformed") + (rec.degradedReason ? ": " + esc(rec.degradedReason) : "") + "</span>" : "") + "</div>" +
+    (rows ? '<table><thead><tr><th>#</th><th>move</th><th>piece</th><th>piece w</th><th>moves</th><th>lift</th><th>role</th><th>pool share</th><th>King p</th><th>final</th><th>repetition</th></tr></thead><tbody>' + rows + "</tbody></table>" : "") +
     "</div></article>";
 }
 
@@ -354,6 +387,13 @@ $("#log").addEventListener("click", (e) => {
 
 $("#engine").addEventListener("change", (e) => setEngine((e.target as HTMLSelectElement).value as EngineKind));
 $("#load").addEventListener("click", () => { ensureD3().then(render, () => render()); });
+$("#clear-cache").addEventListener("click", async () => {
+  if (d3Loading && !d3) return;
+  cache ??= await createModelCache(D3_LITE_URL, undefined, { revision: D3_LITE_REVISION });
+  await cache.clear();
+  await refreshCacheStatus();
+});
+void refreshCacheStatus();
 $("#mode").addEventListener("change", newGame);
 $("#color").addEventListener("change", newGame);
 $("#new").addEventListener("click", newGame);

@@ -1,5 +1,8 @@
 // WebGPU capability check, d3-lite weight-host checks and plain-language decision.js load errors.
-export const D3_LITE_URL = "https://huggingface.co/Jacqkues/d3-lite-decisionjs/resolve/main/";
+/** Pinned Hugging Face commit of Jacqkues/d3-lite-decisionjs (main as of 2026-12-17). Content at a commit is
+ *  immutable, so the OPFS cache is keyed on it and never revalidates over the network. */
+export const D3_LITE_REVISION = "d4d54cab63bf0b1493cb23d0fd838fd253766251";
+export const D3_LITE_URL = "https://huggingface.co/Jacqkues/d3-lite-decisionjs/resolve/" + D3_LITE_REVISION + "/";
 export const D3_LITE_BYTES = 802_817_536; // manifest.json "bytes" (q8)
 /** d3-lite's largest tensor (embed, q8 codes): decision.js refuses a GPU whose buffers are smaller. */
 export const D3_LARGEST_TENSOR = 254_279_680;

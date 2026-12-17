@@ -20,6 +20,15 @@ export const PIECE_ROLE_WEIGHTS: Readonly<Record<PieceSymbol, number>> = Object.
 export interface Tempering { liftExponent: number; roleExponent: number }
 export const DEFAULT_TEMPERING: Readonly<Tempering> = Object.freeze({ liftExponent: 0.5, roleExponent: 0.5 });
 
+/** roleWeight^roleExponent, guarded: a zero role weight is always 0 (even 0^0, which is 1 in JS), and the
+ *  result is always finite (overflow is capped, NaN or negative input gives 0), so pool shares never become NaN. */
+export function temperedRole(roleWeight: number, roleExponent: number): number {
+  if (!Number.isFinite(roleWeight) || roleWeight <= 0) return 0;
+  const v = Math.pow(roleWeight, roleExponent);
+  if (Number.isNaN(v)) return 0;
+  return v === Infinity ? Number.MAX_VALUE : v;
+}
+
 export function checkTempering(t: Partial<Tempering>, base: Tempering = DEFAULT_TEMPERING): Tempering {
   const out = { ...base, ...t };
   for (const k of ["liftExponent", "roleExponent"] as const) if (!Number.isFinite(out[k]) || out[k] < 0) throw new Error(k + " exponent must be a finite number >= 0");
@@ -104,6 +113,12 @@ export interface PoolEntry {
   /** score / sum of all scores (the pool as a distribution) */
   share: number;
   rank: number;
+  /** How many times the position after this move appears in the game history (repetition avoidance). */
+  repetitionCount?: number;
+  /** Multiplier applied to the score for repetition (1 = none, 0 = excluded threefold move). */
+  repetitionFactor?: number;
+  /** This move would make the position occur for the third time. */
+  threefold?: boolean;
 }
 
 /** Every relayed move (the King's own included) in one pool, scored by lift over uniform within its piece:
@@ -113,12 +128,15 @@ export interface PoolEntry {
 export function buildPool(relays: RelayPayload[], roleWeights: Readonly<Record<PieceSymbol, number>> = PIECE_ROLE_WEIGHTS, tempering: Tempering = DEFAULT_TEMPERING): PoolEntry[] {
   const entries = relays.flatMap((r) => r.moves.map((move, i) => {
     const roleWeight = roleWeights[r.piece.type];
-    const roleFactor = Math.pow(Math.max(0, roleWeight), tempering.roleExponent);
+    const roleFactor = temperedRole(roleWeight, tempering.roleExponent);
     const normalizedWeight = r.normalizedWeights[i]!;
     const pieceMoveCount = r.moves.length;
     const lift = pieceMoveCount * normalizedWeight;
-    const temperedLift = Math.pow(lift, tempering.liftExponent);
-    return { move, piece: r.piece, normalizedWeight, pieceMoveCount, lift, temperedLift, roleWeight, roleFactor, score: roleFactor * temperedLift, share: 0, rank: 0 };
+    const tl = Math.pow(lift, tempering.liftExponent);
+    const temperedLift = Number.isFinite(tl) ? tl : tl === Infinity ? Number.MAX_VALUE : 0;
+    const raw = roleFactor * temperedLift;
+    const score = Number.isFinite(raw) ? raw : raw === Infinity ? Number.MAX_VALUE : 0;
+    return { move, piece: r.piece, normalizedWeight, pieceMoveCount, lift, temperedLift, roleWeight, roleFactor, score, share: 0, rank: 0 };
   }));
   const total = entries.reduce((a, e) => a + e.score, 0);
   entries.forEach((e) => (e.share = total > 0 ? e.score / total : 1 / entries.length));

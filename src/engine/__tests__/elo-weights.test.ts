@@ -6,6 +6,10 @@ import { pieceFov } from "../fov";
 import { UniformModel } from "../heuristic";
 import { createBenchApi } from "../bench";
 import { seeded } from "../rng";
+import { DEFAULT_REPETITION } from "../repetition";
+// These tests check pool scoring fairness; repetition avoidance (fog-keyed, which can see chance repeats in random
+// games) is switched off so it does not perturb the shares under test.
+const NOREP = { repetition: { ...DEFAULT_REPETITION, enabled: false } };
 
 const FEN = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3";
 
@@ -26,7 +30,7 @@ describe("role weights default to 1.0", () => {
 
   it("under a uniform model every legal move of every piece type gets exactly the same share", async () => {
     for (const c of randomMidgames(40, 5)) {
-      const rec = (await decideMove(new UniformModel(), c, { rng: seeded(1) }))!;
+      const rec = (await decideMove(new UniformModel(), c, { ...NOREP, rng: seeded(1) }))!;
       expect(rec.pool.length).toBe(c.moves().length);
       const types = new Set(rec.pool.map((e) => e.piece.type));
       expect(types.size).toBeGreaterThan(2);
@@ -37,11 +41,11 @@ describe("role weights default to 1.0", () => {
   it("under a uniform model, exact ties are broken across piece types by the seeded rng", async () => {
     const c = new Chess();
     const played = new Set<string>();
-    for (let s = 0; s < 60; s++) played.add((await decideMove(new UniformModel(), c, { rng: seeded(s) }))!.king.uci);
+    for (let s = 0; s < 60; s++) played.add((await decideMove(new UniformModel(), c, { ...NOREP, rng: seeded(s) }))!.king.uci);
     const from = new Set([...played].map((u) => c.get(u.slice(0, 2) as Square)!.type));
     expect(from.size).toBeGreaterThanOrEqual(2); // pawns and knights (the only piece types that can move): no role decides the tie
     const again = new Set<string>();
-    for (let s = 0; s < 60; s++) again.add((await decideMove(new UniformModel(), c, { rng: seeded(s) }))!.king.uci);
+    for (let s = 0; s < 60; s++) again.add((await decideMove(new UniformModel(), c, { ...NOREP, rng: seeded(s) }))!.king.uci);
     expect([...again].sort()).toEqual([...played].sort());
   });
 });
@@ -90,7 +94,7 @@ describe("tempering", () => {
   it("decideMove honours tempering options and keeps uniform fairness", async () => {
     for (const t of [{ liftExponent: 0.5, roleExponent: 0.5 }, { liftExponent: 1, roleExponent: 1 }, { liftExponent: 0, roleExponent: 0 }]) {
       for (const c2 of randomMidgames(10, 3)) {
-        const rec = (await decideMove(new UniformModel(), c2, { rng: seeded(2), tempering: t }))!;
+        const rec = (await decideMove(new UniformModel(), c2, { ...NOREP, rng: seeded(2), tempering: t }))!;
         expect(rec.tempering).toEqual(t);
         for (const e of rec.pool) expect(e.share).toBeCloseTo(1 / rec.pool.length, 12);
       }
@@ -116,8 +120,8 @@ describe("tempering", () => {
       },
     };
     const c2 = new Chess(FEN);
-    const half = (await decideMove(peaked, c2, { rng: seeded(1), tempering: { liftExponent: 0.5, roleExponent: 0.5 } }))!;
-    const full = (await decideMove(peaked, c2, { rng: seeded(1), tempering: { liftExponent: 1, roleExponent: 1 } }))!;
+    const half = (await decideMove(peaked, c2, { ...NOREP, rng: seeded(1), tempering: { liftExponent: 0.5, roleExponent: 0.5 } }))!;
+    const full = (await decideMove(peaked, c2, { ...NOREP, rng: seeded(1), tempering: { liftExponent: 1, roleExponent: 1 } }))!;
     const topHalf = Math.max(...half.pool.map((e) => e.share)), topFull = Math.max(...full.pool.map((e) => e.share));
     expect(topHalf).toBeLessThan(topFull);
   });
