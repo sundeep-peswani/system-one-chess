@@ -1,7 +1,7 @@
 // One side's turn, game status, and the controller behind both modes.
 import { Chess, type Color, type PieceSymbol, type Square } from "chess.js";
 import { sideFovs, ALL_SQUARES } from "./fov";
-import { buildPool, PIECE_ROLE_WEIGHTS, type PoolEntry } from "./scoring";
+import { buildPool, PIECE_ROLE_WEIGHTS, DEFAULT_TEMPERING, type PoolEntry, type Tempering } from "./scoring";
 import { serializeModel } from "./serialize";
 import { scorePieces, kingDecide, noRelayDecide, type PieceLog, type KingDecision } from "./relay";
 import type { DecisionModel } from "./types";
@@ -33,13 +33,18 @@ export interface TurnRecord {
   msPieces: number;
   msKing: number;
   piecesError?: string;
-  /** The pieces' batched model call failed. */
-  degraded?: boolean;
   kingBlendAlpha: number;
+  tempering: Tempering;
+  /** A model call threw. */
+  degraded: boolean;
+  /** A model answer was missing, malformed, or outside the pool. */
+  malformed: boolean;
+  /** Why the turn is degraded or malformed. */
+  degradedReason?: string;
   san?: string;
 }
 
-export interface DecideOptions { maxChoices?: number; rng?: Rng; pipeline?: Pipeline; roleWeights?: Readonly<Record<PieceSymbol, number>>; kingBlendAlpha?: number }
+export interface DecideOptions { maxChoices?: number; rng?: Rng; pipeline?: Pipeline; roleWeights?: Readonly<Record<PieceSymbol, number>>; kingBlendAlpha?: number; tempering?: Partial<Tempering> }
 
 /** Decide (but do not play) the side-to-move's move. null when the game is over. */
 export async function decideMove(model: DecisionModel, chess: Chess, opts: DecideOptions = {}): Promise<TurnRecord | null> {
@@ -51,18 +56,26 @@ export async function decideMove(model: DecisionModel, chess: Chess, opts: Decid
   const kingSquare = ALL_SQUARES.find((s) => { const p = chess.get(s); return p?.type === "k" && p.color === color; }) as Square;
   const scores = await scorePieces(model, sideFovs(chess), { maxChoices: opts.maxChoices });
   const roleWeights = opts.roleWeights ?? PIECE_ROLE_WEIGHTS;
-  const pool = buildPool(scores.relays, roleWeights);
+  const tempering: Tempering = { ...DEFAULT_TEMPERING, ...(opts.tempering ?? {}) };
+  const pool = buildPool(scores.relays, roleWeights, tempering);
   // Degraded only when the batched call itself failed; single-move pieces may still have relayed, but they
   // must not win by default, so the turn falls back to a seeded random legal move.
   const piecesFailed = !!scores.error;
   const king = piecesFailed && legal.size > 1 && pipeline === "full"
-    ? await kingDecide(model, { color, inCheck: false, kingSquare, roleWeights }, pool, legal, rng, { alpha: opts.kingBlendAlpha, piecesFailed: true })
+    ? await kingDecide(model, { color, inCheck: false, kingSquare, roleWeights, tempering }, pool, legal, rng, { alpha: opts.kingBlendAlpha, piecesFailed: true, ...(scores.error ? { piecesError: scores.error } : {}) })
     : pipeline === "no-relay"
-    ? (legal.size === 1 ? { uci: [...legal][0]!, source: "forced" as const, ranking: [], blendAlpha: opts.kingBlendAlpha ?? 0.5, note: "only one legal move", ms: 0 } : piecesFailed ? await kingDecide(model, { color, inCheck: false, kingSquare }, pool, legal, rng, { piecesFailed: true }) : noRelayDecide(scores.relays, legal, rng))
-    : await kingDecide(model, { color, inCheck: false, kingSquare, roleWeights }, pool, legal, rng, { alpha: opts.kingBlendAlpha });
+    ? (legal.size === 1 ? { uci: [...legal][0]!, source: "forced" as const, ranking: [], blendAlpha: opts.kingBlendAlpha ?? 0.5, note: "only one legal move", ms: 0, degraded: false, malformed: false } : piecesFailed ? await kingDecide(model, { color, inCheck: false, kingSquare }, pool, legal, rng, { piecesFailed: true, ...(scores.error ? { piecesError: scores.error } : {}) }) : (() => { const d = noRelayDecide(scores.relays, legal, rng); if (scores.malformed.length) { d.malformed = true; d.reason = "pieces: " + scores.malformed.join("; "); } return d; })())
+    : await kingDecide(model, { color, inCheck: false, kingSquare, roleWeights, tempering }, pool, legal, rng, { alpha: opts.kingBlendAlpha, piecesMalformed: scores.malformed });
+  // A forced move (the side's only legal move) involves no model output, so it is always clean.
+  const forced = king.source === "forced";
+  const degraded = !forced && (!!scores.error || king.degraded);
+  const malformed = !forced && (scores.malformed.length > 0 || king.malformed);
+  const reasons = forced ? [] : [...(scores.error ? ["pieces: batch call failed: " + scores.error] : scores.malformed.length ? ["pieces: " + scores.malformed.join("; ")] : []), ...(king.reason && !king.reason.startsWith("pieces:") ? [king.reason] : [])];
   return {
     ply: chess.history().length + 1, color, pipeline, inCheck: chess.inCheck(), pieces: scores.logs, pool, roleWeights, king,
-    msPieces: scores.ms, msKing: king.ms, kingBlendAlpha: king.blendAlpha, ...(scores.error ? { piecesError: scores.error, degraded: true } : {}),
+    msPieces: scores.ms, msKing: king.ms, kingBlendAlpha: king.blendAlpha, tempering, degraded, malformed,
+    ...(reasons.length ? { degradedReason: reasons.join(" | ") } : {}),
+    ...(scores.error ? { piecesError: scores.error } : {}),
   };
 }
 

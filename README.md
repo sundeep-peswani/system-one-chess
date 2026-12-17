@@ -13,7 +13,7 @@ Runs fully in the browser: [decision.js](https://github.com/Jacqkues/decision.js
    - More than the cap (255, d3-lite's answer codes): promotions, captures and castling are kept first; the rest get weight 0.
    - A missing or malformed answer drops that piece (no retry, no free-text parsing).
 3. **Relay.** Each piece relays only `{ piece, moves, normalizedWeights }`.
-4. **Combined pool.** The King pools every relayed move, his own included. Each move is scored by its lift over uniform within its piece: `score = PIECE_ROLE_WEIGHTS[role] × pieceMoveCount × normalizedWeight` (K 1.0, Q 1.0, R 0.9, B 0.85, N 0.85, P 0.75). A move the piece rates as average has lift 1.0, so a single-move piece (weight 1.0, lift 1.0) is neutral rather than dominant; under a model with no opinion every move of equal-role pieces gets the same share. Pool shares are `score / Σ score`.
+4. **Combined pool.** The King pools every relayed move, his own included. Each move is scored by its lift over uniform within its piece, tempered: `score = PIECE_ROLE_WEIGHTS[role]^roleExponent × (pieceMoveCount × normalizedWeight)^liftExponent`. Role weights default to 1.0 for every piece and both exponents default to 0.5 (`DEFAULT_TEMPERING`). A move the piece rates as average has lift 1.0, and `1^x = 1`, so under a model with no opinion every legal move of every piece type gets exactly the same share, single-move pieces are neutral, and exact ties are broken by the seeded RNG. Equal default role weights beat an arbitrary near-tie threshold: there is no magic constant, fairness is exact across all pieces, and custom weights remain available for benchmarking (`setRoleWeights`). Pool shares are `score / Σ score`.
 5. **King's choice.** The King makes one `systemOne` `choice` call over the pool. The King's prompt shows the relayed moves, pieces and descriptions but no pool shares or ranks. Final score ∝ `poolShare^α × kingProb^(1−α)` (log-space blend, `KING_BLEND_ALPHA` α = 0.5), normalized over the candidates; the top move is played, and exact ties are broken by the seeded RNG.
    - Only one legal move for the side: played directly, no model call ("forced"). This is the only case labelled forced.
    - One candidate in the pool while the side has more legal moves: that candidate is played, labelled "pool-top".
@@ -40,13 +40,16 @@ Chrome or Edge 113+ on a laptop/desktop GPU with WebGPU `shader-f16` and `subgro
 
 ```ts
 ready(): Promise<void>                          // waits for engine detection, loads the active model if needed
-getMove(fen, side?, opts?): Promise<{ uci, ranking, engine, engineName, source, degraded }>
+getMove(fen, side?, opts?): Promise<{ uci, ranking, engine, engineName, source, degraded, malformed, skip, degradedReason?, tempering }>
                                                 // fen is harness input only; the model sees FOV only
                                                 // engine is 'webgpu' (d3-lite) or 'mock'
                                                 // opts.requireEngine: 'webgpu' (or opts.requireWebGPU: true) throws if the active engine is not webgpu
+                                                // degraded: a model call threw; malformed: an answer was missing, NaN, negative, empty or outside the pool
+                                                // skip = degraded || malformed: harnesses should skip or discount such turns
 setSeed(n): void                                // seeds tie-breaks and the random-legal fallback
 setMode("full" | "no-relay"): void              // no-relay: pieces' top picks only, no role weights, no King call
-setRoleWeights({ p: 1, ... }): void             // override PIECE_ROLE_WEIGHTS for experiments
+setRoleWeights({ p: 1, ... }, { exponent }?): void // override PIECE_ROLE_WEIGHTS; optional role exponent
+setTempering({ liftExponent?, roleExponent? }): void // tempering exponents (defaults 0.5)
 setKingBlend(alpha): void                       // override KING_BLEND_ALPHA (0..1)
 ```
 
@@ -61,10 +64,10 @@ npm run dev
 
 decision.js is vendored in `vendor/decision/` (Apache-2.0), pinned to commit `4782abfd297fe067d965ab7f587a449b7b0cad0a`; see `vendor/decision/VENDOR.md`. No weights are committed.
 
-`.github/workflows/deploy.yml` builds and deploys `dist/` to GitHub Pages on push to `main`. Pages is not enabled yet.
+`.github/workflows/deploy.yml` builds and deploys `dist/` to GitHub Pages on push to `main`.
 
 ## Known limits
 
 - En passant is described as "capture pawn en passant", which reveals an enemy pawn on an adjacent square that is not the destination. This is inherent to the legal move itself.
-- The role weights and α are hand-set defaults; tune them with the bench hook (full vs no-relay) rather than by eye.
-- GPU device loss after loading is reported per turn as a model error (the turn falls back as above); reload the page to recover.
+- Role weights default to 1.0, tempering exponents to 0.5 and α to 0.5; tune them with the bench hook (full vs no-relay) rather than by eye.
+- If the GPU device is lost after loading, the model is unloaded and a banner offers “Reload d3-lite”, so no page refresh is needed.
