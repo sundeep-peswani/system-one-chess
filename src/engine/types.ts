@@ -10,6 +10,8 @@ export interface DecisionModel {
   systemOne(state: unknown, questions: Record<string, Question>): Promise<Response>;
   systemOneBatch(requests: Request[]): Promise<Response[]>;
   destroy?(): void;
+  /** Builds a fresh engine (e.g. d3-lite from the OPFS cache) after this one was disposed as wedged. */
+  reload?(): Promise<DecisionModel>;
 }
 
 export type EngineKind = "webgpu" | "mock";

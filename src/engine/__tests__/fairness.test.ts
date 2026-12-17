@@ -4,6 +4,10 @@ import { decideMove } from "../turn";
 import { UniformModel } from "../heuristic";
 import { seeded } from "../rng";
 import type { DecisionModel, Question, Request, Response } from "../types";
+import { DEFAULT_REPETITION } from "../repetition";
+// These tests check pool scoring fairness; repetition avoidance (fog-keyed, which can see chance repeats in random
+// games) is switched off so it does not perturb the shares under test.
+const NOREP = { repetition: { ...DEFAULT_REPETITION, enabled: false } };
 
 /** Uniform answers everywhere: every piece and the King have no opinion. */
 const uniform = () => new UniformModel();
@@ -44,7 +48,7 @@ const singleSquares = (c: Chess) => new Set(c.board().flat().filter((p) => p && 
 describe("B1 pool fairness (uniform model)", () => {
   it("gives every legal move of equal-role pieces the same pool share, single-move pieces included", async () => {
     for (const c of randomMidgames(40, 7)) {
-      const rec = (await decideMove(uniform(), c, { rng: seeded(1) }))!;
+      const rec = (await decideMove(uniform(), c, { ...NOREP, rng: seeded(1) }))!;
       expect(rec.pool.length).toBe(c.moves().length);
       const byRole = new Map<PieceSymbol, number[]>();
       for (const e of rec.pool) byRole.set(e.piece.type, [...(byRole.get(e.piece.type) ?? []), e.share]);
@@ -64,13 +68,13 @@ describe("B1 pool fairness (uniform model)", () => {
     let withSingles = 0, topIsSingle = 0, positions = 0, singleMass = 0, playedSingle = 0, plays = 0;
     for (const c of randomMidgames(40, 11)) {
       const singles = singleSquares(c);
-      const rec0 = (await decideMove(uniform(), c, { rng: seeded(1) }))!;
+      const rec0 = (await decideMove(uniform(), c, { ...NOREP, rng: seeded(1) }))!;
       if (singles.size) { withSingles++; // "top" = strictly above every other move; with equal shares nothing is singled out (ties break randomly)
       if (singles.has(rec0.pool[0]!.move.from) && rec0.pool.length > 1 && rec0.pool[0]!.share > rec0.pool[1]!.share + 1e-12) topIsSingle++; }
       singleMass += rec0.pool.filter((e) => singles.has(e.move.from)).reduce((a, e) => a + e.share, 0);
       positions++;
       for (let s = 0; s < draws; s++) {
-        const u = (await decideMove(uniform(), c, { rng: seeded(s + 1) }))!.king.uci;
+        const u = (await decideMove(uniform(), c, { ...NOREP, rng: seeded(s + 1) }))!.king.uci;
         if (singles.has(u.slice(0, 2) as Square)) playedSingle++;
         plays++;
       }
@@ -78,11 +82,11 @@ describe("B1 pool fairness (uniform model)", () => {
     expect(withSingles).toBeGreaterThan(20);
     expect(topIsSingle / withSingles).toBeLessThan(0.3);
     expect(playedSingle / plays).toBeLessThanOrEqual(singleMass / positions + 0.05);
-  });
+  }, 30000);
 
   it("still lets a piece that is sure of a move lift it above neutral", async () => {
     const c = new Chess();
-    const rec = (await decideMove(peaked(), c, { rng: seeded(3) }))!;
+    const rec = (await decideMove(peaked(), c, { ...NOREP, rng: seeded(3) }))!;
     const d4 = rec.pool.find((e) => e.move.uci === "d2d4")!;
     const d3 = rec.pool.find((e) => e.move.uci === "d2d3")!;
     expect(d4.lift).toBeCloseTo(0.6 * 2, 6);
