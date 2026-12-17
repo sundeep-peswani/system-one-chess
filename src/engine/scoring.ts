@@ -8,8 +8,23 @@ import type { Question } from "./types";
 export const D3_MAX_CHOICES = 255;
 export const MIN_CHOICES = 2;
 
-/** How much the King trusts each role's normalized move weights when pooling. Surfaced in the relay log. */
-export const PIECE_ROLE_WEIGHTS: Readonly<Record<PieceSymbol, number>> = Object.freeze({ k: 1.0, q: 1.0, r: 0.9, b: 0.85, n: 0.85, p: 0.75 });
+/** Role weights for pooling. All 1.0 by default, so under a model with no opinion every legal move of every
+ *  piece type gets exactly the same pool share and exact ties are broken by the seeded RNG. An arbitrary
+ *  near-tie threshold would need a magic constant and would still bias some positions; equal defaults give exact
+ *  fairness with no threshold, and custom weights stay available (setRoleWeights) for benchmarking. */
+export const PIECE_ROLE_WEIGHTS: Readonly<Record<PieceSymbol, number>> = Object.freeze({ k: 1.0, q: 1.0, r: 1.0, b: 1.0, n: 1.0, p: 1.0 });
+
+/** Tempering exponents: score = roleWeight^roleExponent × (pieceMoveCount × normalizedWeight)^liftExponent.
+ *  1^x = 1, so a move rated as average (lift 1) and a unit role weight are unchanged by any exponent: uniform
+ *  fairness is preserved while peaked lifts and non-unit role weights are softened. */
+export interface Tempering { liftExponent: number; roleExponent: number }
+export const DEFAULT_TEMPERING: Readonly<Tempering> = Object.freeze({ liftExponent: 0.5, roleExponent: 0.5 });
+
+export function checkTempering(t: Partial<Tempering>, base: Tempering = DEFAULT_TEMPERING): Tempering {
+  const out = { ...base, ...t };
+  for (const k of ["liftExponent", "roleExponent"] as const) if (!Number.isFinite(out[k]) || out[k] < 0) throw new Error(k + " exponent must be a finite number >= 0");
+  return out;
+}
 
 const VALUE: Record<PieceSymbol, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 
@@ -78,8 +93,13 @@ export interface PoolEntry {
   pieceMoveCount: number;
   /** pieceMoveCount × normalizedWeight: 1.0 for a move the piece rates as average; n for a certain pick among n. */
   lift: number;
+  /** lift^liftExponent */
+  temperedLift: number;
+  /** The configured role weight (untempered). */
   roleWeight: number;
-  /** roleWeight × pieceMoveCount × normalizedWeight */
+  /** roleWeight^roleExponent */
+  roleFactor: number;
+  /** roleFactor × temperedLift */
   score: number;
   /** score / sum of all scores (the pool as a distribution) */
   share: number;
@@ -87,15 +107,18 @@ export interface PoolEntry {
 }
 
 /** Every relayed move (the King's own included) in one pool, scored by lift over uniform within its piece:
- *  score = roleWeight × n × w. Under a model with no opinion (w = 1/n) every move of equal-role pieces scores
- *  the same, so single-move pieces (lift 1) are neutral instead of dominant. */
-export function buildPool(relays: RelayPayload[], roleWeights: Readonly<Record<PieceSymbol, number>> = PIECE_ROLE_WEIGHTS): PoolEntry[] {
+ *  score = roleWeight^roleExponent × (n × w)^liftExponent (tempering, default exponents 0.5). Under a model with
+ *  no opinion (w = 1/n) lift is 1 and 1^x = 1, so with unit role weights every legal move scores the same and
+ *  single-move pieces (lift 1) are neutral instead of dominant. */
+export function buildPool(relays: RelayPayload[], roleWeights: Readonly<Record<PieceSymbol, number>> = PIECE_ROLE_WEIGHTS, tempering: Tempering = DEFAULT_TEMPERING): PoolEntry[] {
   const entries = relays.flatMap((r) => r.moves.map((move, i) => {
     const roleWeight = roleWeights[r.piece.type];
+    const roleFactor = Math.pow(Math.max(0, roleWeight), tempering.roleExponent);
     const normalizedWeight = r.normalizedWeights[i]!;
     const pieceMoveCount = r.moves.length;
     const lift = pieceMoveCount * normalizedWeight;
-    return { move, piece: r.piece, normalizedWeight, pieceMoveCount, lift, roleWeight, score: roleWeight * lift, share: 0, rank: 0 };
+    const temperedLift = Math.pow(lift, tempering.liftExponent);
+    return { move, piece: r.piece, normalizedWeight, pieceMoveCount, lift, temperedLift, roleWeight, roleFactor, score: roleFactor * temperedLift, share: 0, rank: 0 };
   }));
   const total = entries.reduce((a, e) => a + e.score, 0);
   entries.forEach((e) => (e.share = total > 0 ? e.score / total : 1 / entries.length));

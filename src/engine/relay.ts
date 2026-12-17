@@ -2,7 +2,7 @@
 // Phase 2: the King pools them (his own moves included) and makes one systemOne choice over the pool.
 import type { PieceSymbol, Color, Square } from "chess.js";
 import { type PieceFov, type FovMove, fovSquares, describeMove, plainSan, PIECE_NAMES, COLOR_NAMES } from "./fov";
-import { buildPieceRequest, relayPayload, type RelayPayload, type PoolEntry, D3_MAX_CHOICES, PIECE_ROLE_WEIGHTS } from "./scoring";
+import { buildPieceRequest, relayPayload, type RelayPayload, type PoolEntry, D3_MAX_CHOICES, PIECE_ROLE_WEIGHTS, DEFAULT_TEMPERING, type Tempering } from "./scoring";
 import type { DecisionModel, Request, Response } from "./types";
 import type { Rng } from "./rng";
 
@@ -32,15 +32,25 @@ export interface PieceLog {
   note?: string;
 }
 
-export interface PieceScores { relays: RelayPayload[]; logs: PieceLog[]; error?: string; ms: number }
+export interface PieceScores { relays: RelayPayload[]; logs: PieceLog[]; error?: string; /** Pieces whose answer was missing or malformed. */ malformed: string[]; ms: number }
+
+/** Why a choice answer is unusable, or null if it is fine. */
+export function choiceProblem(res: Response | undefined, name: string, keys: string[]): string | null {
+  const a = res?.answers?.[name];
+  if (!a) return "missing answer";
+  if (a.type !== "choice" || !a.probabilities) return "not a choice answer";
+  const probs = a.probabilities;
+  const p = keys.map((k) => probs[k]);
+  if (p.some((x) => typeof x !== "number" || !Number.isFinite(x))) return "missing, NaN or infinite probability";
+  if (p.some((x) => (x as number) < 0)) return "negative probability";
+  if (p.reduce((s, x) => s + (x as number), 0) <= 0) return "all probabilities zero";
+  return null;
+}
 
 function choiceProbs(res: Response | undefined, keys: string[]): number[] | null {
-  const a = res?.answers?.move;
-  if (!a || a.type !== "choice" || !a.probabilities) return null;
-  const p = keys.map((k) => a.probabilities[k]);
-  if (p.some((x) => typeof x !== "number" || !Number.isFinite(x))) return null;
-  if (p.reduce((s, x) => s + (x as number), 0) <= 0) return null;
-  return p as number[];
+  if (choiceProblem(res, "move", keys)) return null;
+  const a = res!.answers.move as { probabilities: Record<string, number> };
+  return keys.map((k) => a.probabilities[k]!);
 }
 
 export async function scorePieces(model: DecisionModel, fovs: PieceFov[], opts: { maxChoices?: number } = {}): Promise<PieceScores> {
@@ -58,24 +68,32 @@ export async function scorePieces(model: DecisionModel, fovs: PieceFov[], opts: 
     }
   }
   let error: string | undefined;
+  const malformed: string[] = [];
   if (asks.length) {
     let res: Response[] = [];
     try { res = await model.systemOneBatch(asks.map((a) => a.req)); }
     catch (e) { error = (e as Error).message ?? String(e); }
     asks.forEach((a, i) => {
       const p = choiceProbs(res[i], a.offered.map((m) => m.uci));
-      if (!p) { a.log.status = "no-response"; a.log.note = error ? "model error" : "missing or malformed answer"; return; }
+      if (!p) {
+        a.log.status = "no-response";
+        const why = error ? "model error" : (choiceProblem(res[i], "move", a.offered.map((m) => m.uci)) ?? "malformed answer");
+        a.log.note = why;
+        if (!error) malformed.push(PIECE_NAMES[a.fov.type] + " " + a.fov.square + ": " + why);
+        return;
+      }
       a.log.relay = relayPayload(a.fov, p, a.offered);
     });
   }
   const relays = logs.flatMap((l) => (l.relay ? [l.relay] : []));
-  return { relays, logs, ...(error ? { error } : {}), ms: performance.now() - t0 };
+  return { relays, logs, malformed, ...(error ? { error } : {}), ms: performance.now() - t0 };
 }
 
 export interface RankedCandidate {
   uci: string; san: string; piece: RelayPayload["piece"];
   normalizedWeight: number; pieceMoveCount: number; lift: number; roleWeight: number;
   score: number; share: number; kingProb: number; blendAlpha: number; final: number;
+  temperedLift: number; roleFactor: number;
 }
 export type DecisionSource = "king-choice" | "forced" | "pool-top" | "fallback-pool" | "fallback-random" | "no-relay";
 export interface KingDecision {
@@ -85,12 +103,20 @@ export interface KingDecision {
   blendAlpha: number;
   note?: string;
   ms: number;
+  /** A model call threw. */
+  degraded: boolean;
+  /** A model answer was missing, malformed, or outside the pool. */
+  malformed: boolean;
+  reason?: string;
 }
-export interface KingContext { color: Color; inCheck: boolean; kingSquare: Square; roleWeights?: Readonly<Record<PieceSymbol, number>> }
+export interface KingContext { color: Color; inCheck: boolean; kingSquare: Square; roleWeights?: Readonly<Record<PieceSymbol, number>>; tempering?: Tempering }
 export interface KingOptions {
   alpha?: number;
   /** The pieces' batched call failed: the turn is degraded and uses a seeded random legal move. */
   piecesFailed?: boolean;
+  piecesError?: string;
+  /** Pieces whose answers were malformed (the turn is flagged malformed). */
+  piecesMalformed?: string[];
 }
 
 export function randomLegal(legal: Set<string>, rng: Rng): string {
@@ -113,6 +139,7 @@ function kingState(ctx: KingContext, pool: PoolEntry[]) {
     you: { piece: "king", color: COLOR_NAMES[ctx.color], square: ctx.kingSquare },
     relays: [...bySquare.values()],
     roleWeights: ctx.roleWeights ?? PIECE_ROLE_WEIGHTS,
+    tempering: ctx.tempering ?? DEFAULT_TEMPERING,
   };
 }
 const round = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -124,19 +151,23 @@ export async function kingDecide(model: DecisionModel, ctx: KingContext, pool: P
   const cands = pool.filter((e) => legal.has(e.move.uci)).slice(0, D3_MAX_CHOICES);
   const shareSum = cands.reduce((a, e) => a + e.share, 0) || 1;
   const mk = (e: PoolEntry, share: number, kp: number, final: number): RankedCandidate =>
-    ({ uci: e.move.uci, san: e.move.san, piece: e.piece, normalizedWeight: e.normalizedWeight, pieceMoveCount: e.pieceMoveCount, lift: e.lift, roleWeight: e.roleWeight, score: e.score, share, kingProb: kp, blendAlpha: alpha, final });
+    ({ uci: e.move.uci, san: e.move.san, piece: e.piece, normalizedWeight: e.normalizedWeight, pieceMoveCount: e.pieceMoveCount, lift: e.lift, temperedLift: e.temperedLift, roleWeight: e.roleWeight, roleFactor: e.roleFactor, score: e.score, share, kingProb: kp, blendAlpha: alpha, final });
   const byPool = () => cands.map((e) => mk(e, e.share / shareSum, 0, e.share / shareSum));
   const byBlend = (probs: Record<string, number>) => {
     const raw = cands.map((e) => blendFinal(e.share / shareSum, Number.isFinite(probs[e.move.uci]) ? probs[e.move.uci]! : 0, alpha));
     const z = raw.reduce((a, b) => a + b, 0);
     return cands.map((e, i) => mk(e, e.share / shareSum, Number.isFinite(probs[e.move.uci]) ? probs[e.move.uci]! : 0, z > 0 ? raw[i]! / z : e.share / shareSum)).sort((a, b) => b.final - a.final);
   };
-  const done = (uci: string, source: DecisionSource, ranking: RankedCandidate[], note?: string): KingDecision => ({ uci, source, ranking, blendAlpha: alpha, ...(note ? { note } : {}), ms: ms() });
+  const pm = opts.piecesMalformed ?? [];
+  const done = (uci: string, source: DecisionSource, ranking: RankedCandidate[], note?: string, health: { degraded?: boolean; malformed?: boolean; reason?: string } = {}): KingDecision => {
+    const reasons = [...(pm.length ? ["pieces: " + pm.join("; ")] : []), ...(health.reason ? [health.reason] : [])];
+    return { uci, source, ranking, blendAlpha: alpha, ...(note ? { note } : {}), ms: ms(), degraded: !!health.degraded, malformed: !!health.malformed || pm.length > 0, ...(reasons.length ? { reason: reasons.join(" | ") } : {}) };
+  };
 
   // "forced" only when the side has exactly one legal move.
   if (legal.size === 1) return done([...legal][0]!, "forced", byPool(), "only one legal move");
-  if (opts.piecesFailed) return done(randomLegal(legal, rng), "fallback-random", byPool(), "degraded: the pieces' model call failed");
-  if (cands.length === 0) return done(randomLegal(legal, rng), "fallback-random", [], "no candidates came back from the pieces");
+  if (opts.piecesFailed) return done(randomLegal(legal, rng), "fallback-random", byPool(), "degraded: the pieces' model call failed", { degraded: true, reason: "pieces: batch call failed" + (opts.piecesError ? ": " + opts.piecesError : "") });
+  if (cands.length === 0) return done(randomLegal(legal, rng), "fallback-random", [], "no candidates came back from the pieces", { malformed: true, reason: "pieces: no candidates came back" });
   if (cands.length === 1) return done(cands[0]!.move.uci, "pool-top", byPool(), "only one candidate in the pool; no King call");
 
   const criteria = Object.fromEntries(cands.map((e) => [e.move.uci, plainSan(e.move.san) + " by " + PIECE_NAMES[e.piece.type] + " " + e.piece.square + " (" + describeMove(e.move) + ")"]));
@@ -145,10 +176,12 @@ export async function kingDecide(model: DecisionModel, ctx: KingContext, pool: P
     res = await model.systemOne(kingState(ctx, cands), {
       final: { type: "choice", instructions: "You are the " + COLOR_NAMES[ctx.color] + " king. Your pieces relayed weighted moves from what they can each see. Pick the one move your side plays now.", criteria },
     });
-  } catch (e) { return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King call failed, played the top pool move: " + ((e as Error).message ?? String(e))); }
+  } catch (e) { const msg = (e as Error).message ?? String(e); return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King call failed, played the top pool move: " + msg, { degraded: true, reason: "King call failed: " + msg }); }
   const a = res?.answers?.final;
-  if (!a || a.type !== "choice" || !(a.choice in criteria)) return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King answer missing or outside the pool, played the top pool move");
-  const ranking = byBlend(a.probabilities ?? {});
+  const kingBad = !a ? "answer missing" : a.type !== "choice" ? "not a choice answer" : !(a.choice in criteria) ? "choice outside the pool"
+    : choiceProblem(res, "final", cands.map((e) => e.move.uci));
+  if (kingBad) return done(cands[0]!.move.uci, "fallback-pool", byPool(), "King answer unusable (" + kingBad + "), played the top pool move", { malformed: true, reason: "King answer malformed: " + kingBad });
+  const ranking = byBlend(a.type === "choice" ? a.probabilities : {});
   // Exact ties (e.g. a King with no opinion over a fair pool) are broken by the seeded rng, not by list order.
   const top = ranking.filter((c) => Math.abs(c.final - ranking[0]!.final) <= 1e-12);
   const chosen = top[Math.min(top.length - 1, Math.floor(rng() * top.length))]!;
@@ -163,9 +196,9 @@ export function noRelayDecide(relays: RelayPayload[], legal: Set<string>, rng: R
     let best = 0; r.normalizedWeights.forEach((w, i) => w > r.normalizedWeights[best]! && (best = i));
     return { r, move: r.moves[best]!, w: r.normalizedWeights[best]!, n: r.moves.length };
   }).filter((p) => legal.has(p.move.uci));
-  const ranking: RankedCandidate[] = picks.map((p) => ({ uci: p.move.uci, san: p.move.san, piece: p.r.piece, normalizedWeight: p.w, pieceMoveCount: p.n, lift: p.n * p.w, roleWeight: 1, score: p.w, share: p.w, kingProb: 0, blendAlpha: alpha, final: p.w })).sort((a, b) => b.final - a.final || (a.uci < b.uci ? -1 : 1));
-  if (!picks.length) return { uci: randomLegal(legal, rng), source: "fallback-random", ranking, blendAlpha: alpha, note: "no picks came back from the pieces", ms: performance.now() - t0 };
+  const ranking: RankedCandidate[] = picks.map((p) => ({ uci: p.move.uci, san: p.move.san, piece: p.r.piece, normalizedWeight: p.w, pieceMoveCount: p.n, lift: p.n * p.w, temperedLift: p.n * p.w, roleWeight: 1, roleFactor: 1, score: p.w, share: p.w, kingProb: 0, blendAlpha: alpha, final: p.w })).sort((a, b) => b.final - a.final || (a.uci < b.uci ? -1 : 1));
+  if (!picks.length) return { uci: randomLegal(legal, rng), source: "fallback-random", ranking, blendAlpha: alpha, note: "no picks came back from the pieces", ms: performance.now() - t0, degraded: false, malformed: false };
   const top = ranking.filter((c) => c.final === ranking[0]!.final);
   const chosen = top[Math.min(top.length - 1, Math.floor(rng() * top.length))]!;
-  return { uci: chosen.uci, source: "no-relay", ranking, blendAlpha: alpha, ms: performance.now() - t0 };
+  return { uci: chosen.uci, source: "no-relay", ranking, blendAlpha: alpha, ms: performance.now() - t0, degraded: false, malformed: false };
 }

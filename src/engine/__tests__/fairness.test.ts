@@ -65,7 +65,8 @@ describe("B1 pool fairness (uniform model)", () => {
     for (const c of randomMidgames(40, 11)) {
       const singles = singleSquares(c);
       const rec0 = (await decideMove(uniform(), c, { rng: seeded(1) }))!;
-      if (singles.size) { withSingles++; if (singles.has(rec0.pool[0]!.move.from)) topIsSingle++; }
+      if (singles.size) { withSingles++; // "top" = strictly above every other move; with equal shares nothing is singled out (ties break randomly)
+      if (singles.has(rec0.pool[0]!.move.from) && rec0.pool.length > 1 && rec0.pool[0]!.share > rec0.pool[1]!.share + 1e-12) topIsSingle++; }
       singleMass += rec0.pool.filter((e) => singles.has(e.move.from)).reduce((a, e) => a + e.share, 0);
       positions++;
       for (let s = 0; s < draws; s++) {

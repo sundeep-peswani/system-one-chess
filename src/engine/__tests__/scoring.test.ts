@@ -80,7 +80,9 @@ describe("relay payload and combined pool", () => {
     expect(nf3.normalizedWeight).toBeCloseTo(w);
     expect(nf3.pieceMoveCount).toBe(2);
     expect(nf3.lift).toBeCloseTo(2 * w);
-    expect(nf3.score).toBeCloseTo(2 * w * PIECE_ROLE_WEIGHTS.n);
+    expect(nf3.score).toBeCloseTo(Math.pow(2 * w, 0.5) * PIECE_ROLE_WEIGHTS.n, 12); // default lift exponent 0.5
+    const untempered = buildPool([relayPayload(knight, [0.2, 0.6]), relayPayload(pawn, [0.5, 0.5])], PIECE_ROLE_WEIGHTS, { liftExponent: 1, roleExponent: 1 });
+    expect(untempered.find((e) => e.move.uci === "g1f3")!.score).toBeCloseTo(2 * w * PIECE_ROLE_WEIGHTS.n, 12);
     expect(pool.some((e) => e.piece.type === "k")).toBe(true);
     for (let i = 1; i < pool.length; i++) expect(pool[i - 1]!.score).toBeGreaterThanOrEqual(pool[i]!.score);
     expect(pool.reduce((a, e) => a + e.share, 0)).toBeCloseTo(1);

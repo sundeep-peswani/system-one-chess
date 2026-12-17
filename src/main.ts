@@ -85,6 +85,20 @@ function setPhase(t: string) { $("#phase").textContent = t; }
 function setBar(f: number) { $("#bar").style.width = Math.max(0, Math.min(100, f * 100)).toFixed(1) + "%"; }
 function banner(kind: "ok" | "warn" | "error" | "info", text: string) { const b = $("#gpu-banner"); b.className = "banner " + kind; b.textContent = text; }
 
+/** The GPU device was lost after loading: drop the model and let the user reload it without refreshing. */
+function onDeviceLost(reason: string) {
+  playing = false; loopToken++;
+  try { d3?.destroy?.(); } catch { /* already lost */ }
+  d3 = null; d3Loading = null;
+  const btn = $<HTMLButtonElement>("#load");
+  btn.disabled = false; btn.textContent = "Reload d3-lite";
+  setPhase("GPU device lost");
+  setBar(0);
+  banner("error", "The GPU device was lost (" + reason + "). The model was unloaded. Click \u201cReload d3-lite\u201d to load it again (weights usually come from the browser cache), or switch to the Mock engine. No page refresh needed.");
+  if (engine === "d3") game.setModel(mock);
+  render();
+}
+
 async function ensureD3(): Promise<void> {
   if (d3) return;
   if (d3Loading) return d3Loading;
@@ -98,7 +112,7 @@ async function ensureD3(): Promise<void> {
         setBar(loaded / total);
         const mb = (n: number) => (n / 1e6).toFixed(0);
         setPhase("Downloading weights: " + mb(loaded) + " / " + mb(total) + " MB (" + pct(loaded / total) + ")" + (loaded >= total ? " · building GPU pipelines…" : ""));
-      }, setPhase);
+      }, setPhase, onDeviceLost);
       setBar(1);
       setPhase("d3-lite ready in " + ((performance.now() - t0) / 1000).toFixed(1) + " s");
       banner("ok", "d3-lite loaded on WebGPU. Pieces and King now decide with the real model.");
@@ -264,7 +278,7 @@ function renderRecord(rec: TurnRecord): string {
   return '<article class="ply"><header><b>Ply ' + rec.ply + "</b> · " + (rec.color === "w" ? "White" : "Black") + (rec.inCheck ? ' · <span class="badge red">King in check</span>' : "") +
     " · played <b>" + esc(rec.san ?? k.uci) + "</b></header>" +
     '<details><summary>Phase 1 · pieces (' + mobile + "/" + rec.pieces.length + " mobile) · " + rec.msPieces.toFixed(0) + " ms</summary>" + rec.pieces.map((p) => renderPiece(p, rec.roleWeights as Record<PieceSymbol, number>)).join("") + "</details>" +
-    '<div class="king"><div>Phase 2 · King · <span class="badge ' + (k.source === "king-choice" ? "green" : k.source === "forced" ? "blue" : "red") + '">' + src + "</span> · " + rec.msKing.toFixed(0) + " ms · pool of " + rec.pool.length + " · α = " + rec.kingBlendAlpha + (rec.degraded ? ' · <span class="badge red">degraded: pieces\' call failed</span>' : "") + "</div>" +
+    '<div class="king"><div>Phase 2 · King · <span class="badge ' + (k.source === "king-choice" ? "green" : k.source === "forced" ? "blue" : "red") + '">' + src + "</span> · " + rec.msKing.toFixed(0) + " ms · pool of " + rec.pool.length + " · α = " + rec.kingBlendAlpha + " · tempering lift^" + rec.tempering.liftExponent + " role^" + rec.tempering.roleExponent + (rec.degraded || rec.malformed ? ' · <span class="badge red">' + (rec.degraded ? "degraded" : "malformed") + (rec.degradedReason ? ": " + esc(rec.degradedReason) : "") + "</span>" : "") + "</div>" +
     (rows ? '<table><thead><tr><th>#</th><th>move</th><th>piece</th><th>piece w</th><th>moves</th><th>lift</th><th>role</th><th>pool share</th><th>King p</th><th>final</th></tr></thead><tbody>' + rows + "</tbody></table>" : "") +
     "</div></article>";
 }
