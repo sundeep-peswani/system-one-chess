@@ -1,0 +1,32 @@
+{
+  "name": "system-one-chess",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Fog-of-war chess where every piece decides with decision.js (d3-lite, WebGPU) and relays to its King.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "vendored": {
+    "decision.js": {
+      "repo": "https://github.com/Jacqkues/decision.js",
+      "commit": "4782abfd297fe067d965ab7f587a449b7b0cad0a",
+      "built": "npm ci && npm run bundle",
+      "path": "vendor/decision/decision.js",
+      "license": "Apache-2.0"
+    }
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}
